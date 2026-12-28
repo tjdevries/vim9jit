@@ -1,5 +1,3 @@
-use std::collections::HashSet;
-
 use anyhow::Result;
 
 use crate::{Body, ExCommand, Expression, Parser, TokenMeta};
@@ -15,25 +13,21 @@ pub struct TryCommand {
     endtry_eol: TokenMeta,
 }
 
+const TRY_ENDINGS: &[&str] = &["catch", "finally", "endtry"];
+
 impl TryCommand {
     pub fn parse(parser: &Parser) -> Result<ExCommand> {
-        let try_endings: HashSet<String> = HashSet::from_iter(vec![
-            "catch".to_string(),
-            "finally".to_string(),
-            "endtry".to_string(),
-        ]);
-
         Ok(ExCommand::Try(TryCommand {
             try_: parser.expect_identifier_with_text("try")?.into(),
             try_eol: parser.expect_eol()?,
-            body: Body::parse_until_any(parser, &try_endings)?,
+            body: Body::parse_until_any_str(parser, TRY_ENDINGS)?,
             catch: {
-                if parser.front_text().eq("catch") {
+                if parser.front_text_eq("catch") {
                     Some(CatchCommand {
                         catch_: parser.pop().into(),
                         expr: None,
                         catch_eol: parser.expect_eol()?,
-                        body: Body::parse_until_any(parser, &try_endings)?,
+                        body: Body::parse_until_any_str(parser, TRY_ENDINGS)?,
                     })
                 } else {
                     None
