@@ -312,6 +312,7 @@ type TokenAndLexer = (Token<'static>, Option<Box<dyn SubLexer>>);
 pub struct LexerState {
     position: usize,
     read_position: usize,
+    last_row: usize,
 }
 
 pub struct Lexer {
@@ -345,20 +346,21 @@ impl Lexer {
     }
 
     pub fn new(input: &str) -> Self {
-        let chars = input.chars().collect();
-
-        let mut lines = vec![0];
-        lines.extend(
-            input
-                .chars()
-                .enumerate()
-                .filter_map(|(idx, ch)| (ch == '\n').then_some(idx + 1)),
-        );
+        let mut chars = Vec::with_capacity(input.len());
+        let mut lines = Vec::with_capacity((input.len() / 32).max(16));
+        lines.push(0);
+        for (idx, ch) in input.chars().enumerate() {
+            chars.push(ch);
+            if ch == '\n' {
+                lines.push(idx + 1);
+            }
+        }
 
         Self {
             state: RefCell::new(LexerState {
                 position: 0,
                 read_position: 1,
+                last_row: 0,
             }),
             sublexer: Cell::new(None),
             chars,
@@ -369,23 +371,18 @@ impl Lexer {
     fn make_span(&self, start: usize, end: usize) -> Result<Span> {
         anyhow::ensure!(start <= end, "start must be less than end");
 
-        let start_row = self
-            .lines
-            .iter()
-            .enumerate()
-            .find_map(|(line, &ch)| (ch > start).then_some(line))
+        let hint = self.state.borrow().last_row;
+        let start_row = find_row_hinted(&self.lines, start, hint)
             .ok_or_else(|| anyhow::anyhow!("input: {} {}", start, end))
-            .context("start_row")?
-            - 1;
+            .context("start_row")?;
 
-        let end_row = self
-            .lines
-            .iter()
-            .enumerate()
-            .skip(start_row)
-            .find_map(|(line, &ch)| (ch > end).then_some(line))
-            .context("end_row")?
-            - 1;
+        let end_row = if end < self.lines[start_row + 1] {
+            start_row
+        } else {
+            find_row_hinted(&self.lines, end, start_row + 1).context("end_row")?
+        };
+
+        self.state.borrow_mut().last_row = end_row;
 
         Ok(Span {
             start_row,
@@ -443,15 +440,17 @@ impl Lexer {
                 span: self.make_span(pos, self.position())?,
             })
         } else {
+            let end = self.position();
+            let slice = &self.chars[pos..end];
+            let text = if slice.contains(&'\'') {
+                TokenText::Owned(slice.iter().filter(|c| **c != '\'').collect())
+            } else {
+                TokenText::Slice(slice)
+            };
             Ok(Token {
                 kind: TokenKind::Integer,
-                text: TokenText::Owned(
-                    self.chars[pos..self.position()]
-                        .iter()
-                        .filter(|c| **c != '\'')
-                        .collect(),
-                ),
-                span: self.make_span(pos, self.position())?,
+                text,
+                span: self.make_span(pos, end)?,
             })
         }
     }
@@ -509,7 +508,7 @@ impl Lexer {
         loop {
             match self.ch() {
                 Some(&ch) => {
-                    line += &ch.to_string();
+                    line.push(ch);
 
                     if let Some(&peek) = self.peek_char() {
                         if peek == '\n' {
@@ -576,18 +575,14 @@ impl Lexer {
             self.read_char();
         }
 
-        // TODO(clone)
-        let text_str = self.chars[position..self.position()]
-            .iter()
-            .collect::<String>();
+        let slice = &self.chars[position..self.position()];
+        let text = TokenText::Slice(slice);
 
-        let text = TokenText::Slice(self.chars[position..self.position()].into());
-
-        let kind = match text_str.as_str() {
-            "true" => TokenKind::True,
-            "false" => TokenKind::False,
-            "null" => TokenKind::Null,
-            "is" => match self.ch() {
+        let kind = match classify_keyword(slice) {
+            Keyword::True => TokenKind::True,
+            Keyword::False => TokenKind::False,
+            Keyword::Null => TokenKind::Null,
+            Keyword::Is => match self.ch() {
                 Some('#') => {
                     self.read_char();
                     TokenKind::Is
@@ -598,7 +593,7 @@ impl Lexer {
                 }
                 _ => TokenKind::Is,
             },
-            "isnot" => match self.ch() {
+            Keyword::IsNot => match self.ch() {
                 Some('#') => {
                     self.read_char();
                     TokenKind::IsNot
@@ -609,12 +604,12 @@ impl Lexer {
                 }
                 _ => TokenKind::IsNot,
             },
-            "normal" => {
+            Keyword::Normal => {
                 self.sublexer.set(Some(Box::new(NormalModeParser {})));
 
                 TokenKind::Identifier
             }
-            _ => TokenKind::Identifier,
+            Keyword::None => TokenKind::Identifier,
         };
 
         Ok(Token {
@@ -674,19 +669,21 @@ impl Lexer {
         }
     }
 
-    fn literal(&self, ch: char, kind: TokenKind) -> Result<Token> {
+    fn literal(&self, kind: TokenKind) -> Result<Token> {
+        let pos = self.position();
         Ok(Token {
             kind,
-            text: TokenText::Owned(ch.to_string()),
-            span: self.make_span(self.position(), self.position() + 1)?,
+            text: TokenText::Slice(&self.chars[pos..=pos]),
+            span: self.make_span(pos, pos + 1)?,
         })
     }
 
-    fn empty_literal(&self, ch: char, kind: TokenKind) -> Result<Token> {
+    fn empty_literal(&self, kind: TokenKind) -> Result<Token> {
+        let pos = self.position();
         Ok(Token {
             kind,
-            text: TokenText::Owned(ch.to_string()),
-            span: self.make_span(self.position(), self.position())?,
+            text: TokenText::Slice(&self.chars[pos..=pos]),
+            span: self.make_span(pos, pos)?,
         })
     }
 
@@ -723,32 +720,36 @@ impl Lexer {
                     '%' => self.if_peek('=', Percent, PercentEquals),
                     '\\' => {
                         self.read_char();
+                        let pos = self.position();
+                        let _ = self.ch().unwrap();
                         Ok(Token {
                             kind: Escaped,
-                            text: TokenText::Owned(self.ch().unwrap().to_string()),
-                            span: self.make_span(self.position() - 1, self.position())?,
+                            text: TokenText::Slice(&self.chars[pos..=pos]),
+                            span: self.make_span(pos - 1, pos)?,
                         })
                     }
                     '@' => {
                         self.read_char();
+                        let pos = self.position();
+                        let _ = self.ch().unwrap();
                         Ok(Token {
                             kind: Register,
-                            text: TokenText::Owned(self.ch().unwrap().to_string()),
-                            span: self.make_span(self.position() - 1, self.position())?,
+                            text: TokenText::Slice(&self.chars[pos..=pos]),
+                            span: self.make_span(pos - 1, pos)?,
                         })
                     }
 
                     ':' => self.handle_colon(),
-                    '?' => self.literal(ch, QuestionMark),
-                    '^' => self.literal(ch, Caret),
-                    '(' => self.literal(ch, LeftParen),
-                    ')' => self.literal(ch, RightParen),
-                    '[' => self.literal(ch, LeftBracket),
-                    ']' => self.literal(ch, RightBracket),
-                    '{' => self.literal(ch, LeftBrace),
-                    '}' => self.literal(ch, RightBrace),
-                    ',' => self.literal(ch, Comma),
-                    '\n' => self.empty_literal(ch, EndOfLine),
+                    '?' => self.literal(QuestionMark),
+                    '^' => self.literal(Caret),
+                    '(' => self.literal(LeftParen),
+                    ')' => self.literal(RightParen),
+                    '[' => self.literal(LeftBracket),
+                    ']' => self.literal(RightBracket),
+                    '{' => self.literal(LeftBrace),
+                    '}' => self.literal(RightBrace),
+                    ',' => self.literal(Comma),
+                    '\n' => self.empty_literal(EndOfLine),
                     '#' => self.read_comment(),
 
                     // TODO: Handle escaped strings.
@@ -784,10 +785,12 @@ impl Lexer {
     }
 
     fn read_one(&self, kind: TokenKind) -> Result<Token> {
+        let pos = self.position();
+        let _ = self.ch().unwrap();
         Ok(Token {
             kind,
-            text: TokenText::Owned(self.ch().unwrap().to_string()),
-            span: self.make_span(self.position(), self.position() + 1)?,
+            text: TokenText::Slice(&self.chars[pos..=pos]),
+            span: self.make_span(pos, pos + 1)?,
         })
     }
 
@@ -1036,6 +1039,50 @@ fn is_identifier(ch: char) -> bool {
     ch.is_alphanumeric() || ch == '_'
 }
 
+fn find_row_hinted(lines: &[usize], pos: usize, hint: usize) -> Option<usize> {
+    if let Some(next_idx) = hint.checked_add(1) {
+        if let Some(&next) = lines.get(next_idx) {
+            if lines[hint] <= pos && pos < next {
+                return Some(hint);
+            }
+            if let Some(&next2) = lines.get(next_idx + 1) {
+                if next <= pos && pos < next2 {
+                    return Some(next_idx);
+                }
+            }
+        }
+    }
+
+    let idx = lines.partition_point(|&ch| ch <= pos);
+    if idx > 0 && idx < lines.len() {
+        Some(idx - 1)
+    } else {
+        None
+    }
+}
+
+enum Keyword {
+    True,
+    False,
+    Null,
+    Is,
+    IsNot,
+    Normal,
+    None,
+}
+
+fn classify_keyword(slice: &[char]) -> Keyword {
+    match slice {
+        ['i', 's'] => Keyword::Is,
+        ['t', 'r', 'u', 'e'] => Keyword::True,
+        ['n', 'u', 'l', 'l'] => Keyword::Null,
+        ['f', 'a', 'l', 's', 'e'] => Keyword::False,
+        ['i', 's', 'n', 'o', 't'] => Keyword::IsNot,
+        ['n', 'o', 'r', 'm', 'a', 'l'] => Keyword::Normal,
+        _ => Keyword::None,
+    }
+}
+
 pub fn snapshot_lexing(input: &str) -> String {
     let lexer = Lexer::new(input);
 
@@ -1114,4 +1161,100 @@ mod test {
     snapshot!(test_matchparen, "../../shared/snapshots/matchparen.vim");
     snapshot!(test_handlers, "../../shared/snapshots/lsp_handlers.vim");
     snapshot!(test_selection, "../../shared/snapshots/lsp_selection.vim");
+
+    #[test]
+    fn test_find_row_hinted_matches_linear() {
+        let lines = [0, 5, 12, 13, 30, 100];
+        let linear = |pos: usize| {
+            lines
+                .iter()
+                .enumerate()
+                .find_map(|(line, &ch)| (ch > pos).then_some(line))
+                .and_then(|line| line.checked_sub(1))
+        };
+
+        for pos in 0..=110 {
+            let expected = linear(pos);
+            for hint in [0, 1, 2, 3, 4, 5, 6, 99, usize::MAX - 1, usize::MAX] {
+                assert_eq!(
+                    find_row_hinted(&lines, pos, hint),
+                    expected,
+                    "pos={pos}, hint={hint}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn test_make_span_boundaries_and_errors() {
+        let lexer = Lexer::new("abc\ndef\nghi\n");
+        // Single-line and cross-line spans, including backward/jump queries after hint updates.
+        assert_eq!(
+            lexer.make_span(0, 3).unwrap(),
+            Span {
+                start_row: 0,
+                start_col: 0,
+                end_row: 0,
+                end_col: 3,
+            }
+        );
+        // Exact line-start boundary: end == lines[start_row + 1] belongs to row 1, col 0.
+        assert_eq!(
+            lexer.make_span(0, 4).unwrap(),
+            Span {
+                start_row: 0,
+                start_col: 0,
+                end_row: 1,
+                end_col: 0,
+            }
+        );
+        assert_eq!(
+            lexer.make_span(4, 10).unwrap(),
+            Span {
+                start_row: 1,
+                start_col: 0,
+                end_row: 2,
+                end_col: 2,
+            }
+        );
+        // Jump backward past cached hint
+        assert_eq!(
+            lexer.make_span(1, 2).unwrap(),
+            Span {
+                start_row: 0,
+                start_col: 1,
+                end_row: 0,
+                end_col: 2,
+            }
+        );
+        // Error cases preserved
+        assert!(lexer.make_span(5, 4).is_err());
+        assert!(lexer.make_span(12, 12).is_err());
+        assert!(lexer.make_span(0, 12).is_err());
+    }
+
+    #[test]
+    fn test_classify_keyword_all_cases() {
+        let cases = [
+            ("true", TokenKind::True),
+            ("false", TokenKind::False),
+            ("null", TokenKind::Null),
+            ("is", TokenKind::Is),
+            ("isnot", TokenKind::IsNot),
+            ("normal", TokenKind::Identifier),
+            ("tru", TokenKind::Identifier),
+            ("truee", TokenKind::Identifier),
+            ("fals", TokenKind::Identifier),
+            ("nul", TokenKind::Identifier),
+            ("isno", TokenKind::Identifier),
+            ("norma", TokenKind::Identifier),
+            ("normally", TokenKind::Identifier),
+        ];
+        for (word, expected) in cases {
+            let input = format!("{word}\n");
+            let lexer = Lexer::new(&input);
+            let tok = lexer.next_token().unwrap();
+            assert_eq!(tok.kind, expected, "word={word}");
+        }
+    }
 }
