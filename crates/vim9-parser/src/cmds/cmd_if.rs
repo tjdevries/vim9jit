@@ -1,5 +1,3 @@
-use std::collections::HashSet;
-
 use anyhow::Result;
 
 use crate::{Body, ExCommand, Expression, Parser, Precedence, TokenMeta};
@@ -31,34 +29,30 @@ pub struct ElseCommand {
     pub body: Body,
 }
 
+const IF_ENDINGS: &[&str] = &["elseif", "else", "endif"];
+
 impl IfCommand {
     pub fn parse(parser: &Parser) -> Result<ExCommand> {
-        let if_endings: HashSet<String> = HashSet::from_iter(vec![
-            "elseif".to_string(),
-            "else".to_string(),
-            "endif".to_string(),
-        ]);
-
         Ok(ExCommand::If(IfCommand {
             if_tok: parser.expect_identifier_with_text("if")?.into(),
             condition: Expression::parse(parser, Precedence::Lowest)?,
             if_eol: parser.expect_eol()?,
-            body: Body::parse_until_any(parser, &if_endings)?,
+            body: Body::parse_until_any_str(parser, IF_ENDINGS)?,
             elseifs: {
                 let mut elseifs = Vec::new();
-                while parser.front_ref().text.equals("elseif") {
+                while parser.front_text_eq("elseif") {
                     elseifs.push(ElseIfCommand {
                         elseif_tok: parser.pop().into(),
                         condition: Expression::parse(parser, Precedence::Lowest)?,
                         elseif_eol: parser.expect_eol()?,
-                        body: Body::parse_until_any(parser, &if_endings)?,
+                        body: Body::parse_until_any_str(parser, IF_ENDINGS)?,
                     })
                 }
 
                 elseifs
             },
             else_command: {
-                if parser.front_ref().text.equals("else") {
+                if parser.front_text_eq("else") {
                     Some(ElseCommand {
                         else_tok: parser.pop().into(),
                         else_eol: parser.expect_eol()?,

@@ -12,7 +12,7 @@ use macros::parse_context;
 use once_cell::sync::OnceCell;
 use tracing_subscriber::util::SubscriberInitExt;
 use types::TypeOpts;
-use vim9_lexer::{Lexer, Span, Token, TokenKind};
+use vim9_lexer::{Lexer, Span, Token, TokenKind, TokenText};
 mod cmds;
 pub use cmds::{
     cmd_auto::{AugroupCommand, AutocmdBlock, AutocmdCommand},
@@ -383,7 +383,7 @@ impl ImportCommand {
                 eol: parser.expect_eol()?,
             },
             TokenKind::Identifier | TokenKind::SingleQuoteString | TokenKind::DoubleQuoteString => {
-                let autoload = if parser.front_ref().text.equals("autoload") {
+                let autoload = if parser.front_text_eq("autoload") {
                     parser.next_token();
                     true
                 } else {
@@ -395,7 +395,7 @@ impl ImportCommand {
                     autoload,
                     file: parser.pop().text,
                     name: {
-                        if parser.front_ref().text.equals("as") {
+                        if parser.front_text_eq("as") {
                             // pop as
                             parser.pop();
 
@@ -456,7 +456,11 @@ impl EchoCommand {
     pub fn parse(parser: &Parser) -> Result<ExCommand> {
         let echo: TokenMeta = parser
             .expect_fn_token(
-                |t| matches!(t.text.to_string().as_str(), "echo" | "echon" | "echomsg"),
+                |t| {
+                    token_text_eq(&t.text, "echo")
+                        || token_text_eq(&t.text, "echon")
+                        || token_text_eq(&t.text, "echomsg")
+                },
                 true,
             )?
             .into();
@@ -609,18 +613,7 @@ pub enum StatementCommand {
 
 impl StatementCommand {
     pub fn matches(parser: &Parser) -> bool {
-        parser.front_kind() == TokenKind::Colon
-            || parser.line_matches(|t| {
-                matches!(
-                    t.kind,
-                    TokenKind::Equal
-                        | TokenKind::PlusEquals
-                        | TokenKind::MinusEquals
-                        | TokenKind::MulEquals
-                        | TokenKind::DivEquals
-                        | TokenKind::StringConcatEquals
-                )
-            })
+        parser.front_kind() == TokenKind::Colon || parser.line_matches_kind(|k| k.is_assignment())
     }
 
     pub fn parse(parser: &Parser) -> Result<ExCommand> {
@@ -688,9 +681,18 @@ impl Body {
         Ok(Body { commands })
     }
 
+    pub(crate) fn parse_until_any_str(parser: &Parser, identifiers: &[&str]) -> Result<Body> {
+        let mut commands = vec![];
+        while !identifiers.iter().any(|id| parser.front_text_eq(id)) {
+            commands.push(parser.parse_command()?);
+        }
+
+        Ok(Body { commands })
+    }
+
     pub fn parse_until(parser: &Parser, identifier: &str) -> Result<Body> {
         let mut commands = vec![];
-        while parser.front_text().as_str() != identifier {
+        while !parser.front_text_eq(identifier) {
             commands.push(parser.parse_command()?);
         }
 
@@ -1216,7 +1218,7 @@ pub struct VimBoolean {
     pub value: bool,
 }
 
-type PrefixFn = Box<dyn Fn(&Parser) -> Result<Expression>>;
+type PrefixFn = fn(&Parser) -> Result<Expression>;
 
 #[derive(Debug, PartialEq, Clone)]
 pub struct PrefixExpression {
@@ -1225,7 +1227,7 @@ pub struct PrefixExpression {
     pub right: Box<Expression>,
 }
 
-type InfixFn = Box<dyn Fn(&Parser, Box<Expression>) -> Result<Expression>>;
+type InfixFn = fn(&Parser, Box<Expression>) -> Result<Expression>;
 
 #[derive(Debug, PartialEq, Clone)]
 pub struct InfixExpression {
@@ -1592,11 +1594,8 @@ impl CallCommand {
     }
 
     pub fn matches(parser: &Parser) -> bool {
-        parser.line_contains_kind(TokenKind::LeftParen)
-            // && parser.line_contains_kind(TokenKind::RightParen)
-            && !parser.line_contains_any(|t| {
-                t.kind.is_assignment() || t.kind == TokenKind::MethodArrow
-            })
+        let flags = parser.scan_line_flags();
+        flags.has_left_paren && !flags.has_assignment && !flags.has_method_arrow
     }
 }
 
@@ -1916,26 +1915,43 @@ mod infix_expr {
 
 #[derive(Debug)]
 pub struct PeekInfo {
-    next: TokenOwned,
-    post_whitespace: TokenOwned,
-    post_comment: TokenOwned,
+    next: TokenKind,
+    post_whitespace: TokenKind,
+    post_comment: TokenKind,
+    skipped_ws: bool,
+    skipped_comment: bool,
 }
 
 impl PeekInfo {
     fn relevant_kind(&self) -> &TokenKind {
-        if is_multiline_kind(&self.post_comment.kind) {
-            &self.post_comment.kind
-        } else {
-            &self.post_whitespace.kind
-        }
-    }
-
-    fn infix_token(&self) -> &TokenOwned {
-        if is_multiline_kind(&self.post_comment.kind) {
+        if is_multiline_kind(&self.post_comment) {
             &self.post_comment
         } else {
             &self.post_whitespace
         }
+    }
+
+    fn infix_kind_and_skipped(&self) -> (&TokenKind, bool) {
+        if is_multiline_kind(&self.post_comment) {
+            (&self.post_comment, self.skipped_comment)
+        } else {
+            (&self.post_whitespace, self.skipped_ws)
+        }
+    }
+}
+
+#[derive(Debug, PartialEq, Eq, Clone, Copy)]
+struct LineFlags {
+    has_left_paren: bool,
+    has_assignment: bool,
+    has_method_arrow: bool,
+}
+
+fn token_text_eq(text: &TokenText<'_>, expected: &str) -> bool {
+    match text {
+        TokenText::Slice(chars) => chars.iter().copied().eq(expected.chars()),
+        TokenText::Owned(s) => s.as_str() == expected,
+        TokenText::Empty => false,
     }
 }
 
@@ -1986,6 +2002,37 @@ impl<'a> Parser<'a> {
         self.token_buffer.borrow()[0].text.to_string()
     }
 
+    pub(crate) fn front_text_eq(&self, expected: &str) -> bool {
+        token_text_eq(&self.token_buffer.borrow()[0].text, expected)
+    }
+
+    fn front_text_ascii<'b>(&self, buf: &'b mut [u8; 16]) -> Option<&'b str> {
+        let tokens = self.token_buffer.borrow();
+        match &tokens[0].text {
+            TokenText::Slice(chars) => {
+                if chars.len() > buf.len() {
+                    return None;
+                }
+                for (dst, &ch) in buf.iter_mut().zip(chars.iter()) {
+                    if !ch.is_ascii() {
+                        return None;
+                    }
+                    *dst = ch as u8;
+                }
+                std::str::from_utf8(&buf[..chars.len()]).ok()
+            }
+            TokenText::Owned(s) => {
+                let bytes = s.as_bytes();
+                if bytes.len() > buf.len() {
+                    return None;
+                }
+                buf[..bytes.len()].copy_from_slice(bytes);
+                std::str::from_utf8(&buf[..bytes.len()]).ok()
+            }
+            TokenText::Empty => None,
+        }
+    }
+
     fn front_kind(&self) -> TokenKind {
         self.token_buffer.borrow()[0].kind.clone()
     }
@@ -2003,15 +2050,64 @@ impl<'a> Parser<'a> {
     }
 
     fn peek_nkind(&self, n: usize) -> TokenKind {
-        self.peek_n(n).kind
+        let tokens = self.token_buffer.borrow();
+        match tokens.len() {
+            0 | 1 => panic!("Should always have a least 2 entries"),
+            len if len > n => tokens[n].kind.clone(),
+            _ => {
+                drop(tokens);
+                self.fill_buffer(n);
+                self.token_buffer.borrow()[n].kind.clone()
+            }
+        }
     }
 
     fn peek_real_kind(&self) -> TokenKind {
-        self.peek_info().post_whitespace.kind
+        self.peek_info().post_whitespace
     }
 
     fn current_precedence(&self) -> Result<Precedence> {
         Ok(self.get_precedence(&self.front_kind())?.unwrap_or_default())
+    }
+
+    fn line_matches_kind<F>(&self, f: F) -> bool
+    where
+        F: Fn(&TokenKind) -> bool,
+    {
+        let mut peek_index = 0;
+        loop {
+            let kind = self.peek_nkind(peek_index);
+            if kind == TokenKind::EndOfLine || kind == TokenKind::EndOfFile {
+                return false;
+            } else if f(&kind) {
+                return true;
+            }
+
+            peek_index += 1
+        }
+    }
+
+    fn scan_line_flags(&self) -> LineFlags {
+        let mut flags = LineFlags {
+            has_left_paren: false,
+            has_assignment: false,
+            has_method_arrow: false,
+        };
+        let mut peek_index = 0;
+        loop {
+            let kind = self.peek_nkind(peek_index);
+            if kind == TokenKind::EndOfLine || kind == TokenKind::EndOfFile {
+                return flags;
+            }
+            if kind == TokenKind::LeftParen {
+                flags.has_left_paren = true;
+            } else if kind.is_assignment() {
+                flags.has_assignment = true;
+            } else if kind == TokenKind::MethodArrow {
+                flags.has_method_arrow = true;
+            }
+            peek_index += 1;
+        }
     }
 
     fn line_matches<F>(&self, f: F) -> bool
@@ -2032,40 +2128,30 @@ impl<'a> Parser<'a> {
     }
 
     fn line_contains_kind(&self, kind: TokenKind) -> bool {
-        let mut peek_index = 0;
-        loop {
-            let tok = self.peek_n(peek_index);
-            if tok.kind == TokenKind::EndOfLine || tok.kind == TokenKind::EndOfFile {
-                return false;
-            } else if tok.kind == kind {
-                return true;
-            }
-
-            peek_index += 1
-        }
+        self.line_matches_kind(|k| *k == kind)
     }
 
     fn line_contains_any<F>(&self, f: F) -> bool
     where
         F: Fn(&TokenOwned) -> bool,
     {
-        let mut peek_index = 0;
-        loop {
-            let tok = self.peek_n(peek_index);
-            if tok.kind == TokenKind::EndOfLine || tok.kind == TokenKind::EndOfFile {
-                return false;
-            } else if f(&tok) {
-                return true;
-            }
-
-            peek_index += 1
-        }
+        self.line_matches(f)
     }
 
     fn peek_info(&self) -> PeekInfo {
-        let next = self.peek();
-        let mut post_whitespace = None;
-        let mut post_comment = None;
+        let next = self.peek_kind();
+        if next != TokenKind::EndOfLine && next != TokenKind::Comment {
+            return PeekInfo {
+                post_whitespace: next.clone(),
+                post_comment: next.clone(),
+                next,
+                skipped_ws: false,
+                skipped_comment: false,
+            };
+        }
+
+        let mut post_whitespace: Option<(TokenKind, usize)> = None;
+        let mut post_comment: Option<(TokenKind, usize)> = None;
 
         let mut peek_index = 1;
         loop {
@@ -2075,21 +2161,26 @@ impl<'a> Parser<'a> {
             }
 
             if post_whitespace.is_none() && !kind.is_whitespace() {
-                post_whitespace = Some(self.peek_n(peek_index));
+                post_whitespace = Some((kind.clone(), peek_index));
             }
 
             if post_comment.is_none() && !kind.is_whitespace() && kind != TokenKind::Comment {
-                post_comment = Some(self.peek_n(peek_index));
+                post_comment = Some((kind, peek_index));
                 break;
             }
 
             peek_index += 1;
         }
 
+        let (post_ws, ws_idx) = post_whitespace.unwrap_or((TokenKind::EndOfFile, peek_index));
+        let (post_cm, cm_idx) = post_comment.unwrap_or((TokenKind::EndOfFile, peek_index));
+
         PeekInfo {
             next,
-            post_whitespace: post_whitespace.unwrap_or_else(|| self.peek_n(peek_index)),
-            post_comment: post_comment.unwrap_or_else(|| self.peek_n(peek_index)),
+            post_whitespace: post_ws,
+            post_comment: post_cm,
+            skipped_ws: ws_idx > 1,
+            skipped_comment: cm_idx > 1,
         }
     }
 
@@ -2097,7 +2188,7 @@ impl<'a> Parser<'a> {
         use prefix_expr::*;
         use TokenKind::*;
 
-        Some(Box::new(match self.front_kind() {
+        Some(match self.front_kind() {
             Integer | Float => parse_number,
             Identifier => parse_identifier,
             Register => parse_register,
@@ -2116,7 +2207,7 @@ impl<'a> Parser<'a> {
             True | False => parse_bool,
             Plus | Minus | Bang | Percent | Increment | Decrement => parse_prefix_operator,
             _ => return None,
-        }))
+        })
     }
 
     fn get_precedence(&self, kind: &TokenKind) -> Result<Option<Precedence>> {
@@ -2173,12 +2264,10 @@ impl<'a> Parser<'a> {
         }))
     }
 
-    fn get_infix_fn(&self) -> Option<InfixFn> {
-        let peek_info = self.peek_info();
-        let peek_token = peek_info.infix_token();
-        let skipped = &peek_info.next != peek_token;
+    fn get_infix_fn(&self, peek_info: &PeekInfo) -> Option<InfixFn> {
+        let (peek_kind, skipped) = peek_info.infix_kind_and_skipped();
 
-        Some(Box::new(match peek_token.kind {
+        Some(match peek_kind {
             // Mathemtical operations
             TokenKind::Plus
             | TokenKind::Minus
@@ -2224,7 +2313,7 @@ impl<'a> Parser<'a> {
             // TokenKind::SpacedColon => infix_expr::parser_index_type,
             TokenKind::Identifier => return None,
             _ => unimplemented!("get_infix_fn: {:#?}", self),
-        }))
+        })
     }
 
     fn parse_expression(&self, prec: Precedence) -> Result<Expression> {
@@ -2247,7 +2336,7 @@ impl<'a> Parser<'a> {
                 break;
             }
 
-            let infix = match self.get_infix_fn() {
+            let infix = match self.get_infix_fn(&peeked) {
                 Some(infix) => infix,
                 None => return Ok(left),
             };
@@ -2432,17 +2521,13 @@ impl<'a> Parser<'a> {
     }
 
     fn command_match(&self, full: &str) -> bool {
-        self.front_ref().text.equals(full)
+        self.front_text_eq(full)
     }
 
     pub fn parse_command(&self) -> Result<ExCommand> {
         use TokenKind::*;
 
-        if *self.mode.borrow() == ParserMode::PreVim9Script
-            && !self.command_match("vim9script")
-            && !self.command_match("def")
-            && self.command_match("let")
-        {
+        if *self.mode.borrow() == ParserMode::PreVim9Script && self.command_match("let") {
             return SharedCommand::parse(self);
         }
 
@@ -2455,7 +2540,7 @@ impl<'a> Parser<'a> {
         // Perhaps return as separate item/note for ExCommand, or return as tuple.
         //  Could additionally be added as ExCommand parent type or something.
         //  Will just be an annoying amount of writing :)
-        if self.front_ref().text.equals("silent") {
+        if self.front_text_eq("silent") {
             self.next_token();
             if self.front_kind() == Bang {
                 self.next_token();
@@ -2480,88 +2565,67 @@ impl<'a> Parser<'a> {
             Comment => ExCommand::Comment(self.pop()),
 
             Identifier => {
-                if self.command_match("vim9script") {
-                    // We've now seen vim9script, go ahead and update
-                    *self.mode.borrow_mut() = ParserMode::PostVim9Script;
+                let mut cmd_buf = [0u8; 16];
+                match self.front_text_ascii(&mut cmd_buf) {
+                    Some("vim9script") => {
+                        // We've now seen vim9script, go ahead and update
+                        *self.mode.borrow_mut() = ParserMode::PostVim9Script;
 
-                    ExCommand::Vim9Script(Vim9ScriptCommand::parse(self)?)
-                } else if self.command_match("execute") {
-                    ExecuteCommand::parse(self)?
-                } else if VarCommand::matches(self) {
-                    VarCommand::parse(self)?
-                } else if self.command_match("echo")
-                    || self.command_match("echon")
-                    || self.command_match("echomsg")
-                {
-                    EchoCommand::parse(self)?
-                } else if self.command_match("call") {
-                    CallCommand::parse(self)?
-                } else if self.command_match("def") {
-                    DefCommand::parse(self)?
-                } else if self.command_match("if") {
-                    return IfCommand::parse(self);
-                } else if self.command_match("return") {
-                    ReturnCommand::parse(self)?
-                } else if self.command_match("finish") {
-                    FinishCommand::parse(self)?
-                } else if self.command_match("export") {
-                    ExportCommand::parse(self)?
-                } else if self.command_match("import") {
-                    ImportCommand::parse(self)?
-                } else if self.command_match("augroup") {
-                    AugroupCommand::parse(self)?
-                } else if self.command_match("autocmd") {
-                    AutocmdCommand::parse(self)?
-                } else if self.command_match("command") {
-                    UserCommand::parse(self)?
-                } else if
-                // Set commands
-                self.command_match("set") || self.command_match("setlocal") ||
-                // Map commands
-                self.command_match("nnoremap")
-                    || self.command_match("inoremap")
-                    || self.command_match("anoremenu")
-                    || self.command_match("normal")
-                {
-                    // Mapping commands
-                    SharedCommand::parse(self)?
-                } else if self.command_match("unlet") {
-                    println!("TODO: UNLET");
-                    return SharedCommand::parse(self);
-                } else if self.command_match("for") {
-                    ForCommand::parse(self)?
-                } else if self.command_match("while") {
-                    return WhileCommand::parse(self);
-                } else if self.command_match("try") {
-                    TryCommand::parse(self)?
-                } else if self.command_match("defer") {
-                    DeferCommand::parse(self)?
-                } else if self.command_match("break") {
-                    BreakCommand::parse(self)?
-                } else if self.command_match("continue") {
-                    ContinueCommand::parse(self)?
-                }
-                // The following commands must remain at the bottom end of the list
-                //
-                // This is true of a few of the other kind of "dynamic" style commands
-                // that are detected/guessed by what the rest of the line looks like.
-                else if CallCommand::matches(self) {
-                    CallCommand::parse(self)?
-                } else if StatementCommand::matches(self) {
-                    // TODO: There are some kind of assignments that aren't legal if there is a
-                    // colon. I'm not sure what to do about that... it seems a bit weird.
+                        ExCommand::Vim9Script(Vim9ScriptCommand::parse(self)?)
+                    }
+                    Some("execute") => ExecuteCommand::parse(self)?,
+                    Some("var" | "const" | "final") => VarCommand::parse(self)?,
+                    Some("echo" | "echon" | "echomsg") => EchoCommand::parse(self)?,
+                    Some("call") => CallCommand::parse(self)?,
+                    Some("def") => DefCommand::parse(self)?,
+                    Some("if") => return IfCommand::parse(self),
+                    Some("return") => ReturnCommand::parse(self)?,
+                    Some("finish") => FinishCommand::parse(self)?,
+                    Some("export") => ExportCommand::parse(self)?,
+                    Some("import") => ImportCommand::parse(self)?,
+                    Some("augroup") => AugroupCommand::parse(self)?,
+                    Some("autocmd") => AutocmdCommand::parse(self)?,
+                    Some("command") => UserCommand::parse(self)?,
+                    // Set & Map commands
+                    Some("set" | "setlocal" | "nnoremap" | "inoremap" | "anoremenu" | "normal") => {
+                        SharedCommand::parse(self)?
+                    }
+                    Some("unlet") => {
+                        println!("TODO: UNLET");
+                        return SharedCommand::parse(self);
+                    }
+                    Some("for") => ForCommand::parse(self)?,
+                    Some("while") => return WhileCommand::parse(self),
+                    Some("try") => TryCommand::parse(self)?,
+                    Some("defer") => DeferCommand::parse(self)?,
+                    Some("break") => BreakCommand::parse(self)?,
+                    Some("continue") => ContinueCommand::parse(self)?,
+                    // The following commands must remain at the bottom end of the list
                     //
-                    // But I can't find the exact reasoning behind this.
-                    //
-                    // It's illegal to do:
-                    //
-                    // var sum = 1
-                    // :sum = sum + 1
-                    StatementCommand::parse(self)?
-                } else if self.line_contains_kind(MethodArrow) {
-                    EvalCommand::parse(self)?
-                } else {
-                    SharedCommand::parse(self)?
+                    // This is true of a few of the other kind of "dynamic" style commands
+                    // that are detected/guessed by what the rest of the line looks like.
+                    _ => {
+                        let flags = self.scan_line_flags();
+                        if flags.has_left_paren && !flags.has_assignment && !flags.has_method_arrow
+                        {
+                            CallCommand::parse(self)?
+                        } else if flags.has_assignment {
+                            // TODO: There are some kind of assignments that aren't legal if there is a
+                            // colon. I'm not sure what to do about that... it seems a bit weird.
+                            //
+                            // But I can't find the exact reasoning behind this.
+                            //
+                            // It's illegal to do:
+                            //
+                            // var sum = 1
+                            // :sum = sum + 1
+                            StatementCommand::parse(self)?
+                        } else if flags.has_method_arrow {
+                            EvalCommand::parse(self)?
+                        } else {
+                            SharedCommand::parse(self)?
+                        }
+                    }
                 }
             }
             LeftBracket => EvalCommand::parse(self)?,
@@ -2742,11 +2806,13 @@ impl<'a> Parser<'a> {
         // >    ->something()
         //
         // Honestly, this is not a good solution :/
+        if self.front_kind() != TokenKind::Identifier {
+            return None;
+        }
         let peek_info = self.peek_info();
 
-        if self.front_kind() == TokenKind::Identifier
-            && peek_info.next.kind == TokenKind::EndOfLine
-            && peek_info.post_comment.kind == TokenKind::MethodArrow
+        if peek_info.next == TokenKind::EndOfLine
+            && peek_info.post_comment == TokenKind::MethodArrow
         {
             return Some(EvalCommand::parse(self));
         }
@@ -2856,6 +2922,65 @@ mod test {
         assert_eq!(parser.peek_n(3).kind, TokenKind::Identifier);
         assert_eq!(parser.peek_n(4).kind, TokenKind::Equal);
         assert_eq!(parser.peek_n(1).kind, TokenKind::EndOfLine);
+    }
+
+    #[test]
+    fn test_peek_info_and_line_flags() {
+        // Fast path: next token is neither Eol nor Comment
+        let l1 = Lexer::new("g:foo\n");
+        let p1 = Parser::new(&l1);
+        let info1 = p1.peek_info();
+        assert_eq!(info1.next, TokenKind::Colon);
+        assert_eq!(info1.infix_kind_and_skipped(), (&TokenKind::Colon, false));
+
+        // Skipped newline before colon
+        let l2 = Lexer::new("foo\n:bar\n");
+        let p2 = Parser::new(&l2);
+        let info2 = p2.peek_info();
+        assert_eq!(info2.next, TokenKind::EndOfLine);
+        assert_eq!(info2.infix_kind_and_skipped(), (&TokenKind::Colon, true));
+
+        // Multiline method arrow across newline and comment
+        let l3 = Lexer::new("foo\n# comment\n->bar()\n");
+        let p3 = Parser::new(&l3);
+        let info3 = p3.peek_info();
+        assert_eq!(info3.next, TokenKind::EndOfLine);
+        assert_eq!(info3.post_whitespace, TokenKind::Comment);
+        assert_eq!(info3.post_comment, TokenKind::MethodArrow);
+        assert_eq!(
+            info3.infix_kind_and_skipped(),
+            (&TokenKind::MethodArrow, true)
+        );
+
+        // Line flags combinations
+        let l4 = Lexer::new("foo(1, 2)\n");
+        let p4 = Parser::new(&l4);
+        assert_eq!(
+            p4.scan_line_flags(),
+            LineFlags {
+                has_left_paren: true,
+                has_assignment: false,
+                has_method_arrow: false,
+            }
+        );
+
+        let l5 = Lexer::new("x = foo()->bar()\n");
+        let p5 = Parser::new(&l5);
+        assert_eq!(
+            p5.scan_line_flags(),
+            LineFlags {
+                has_left_paren: true,
+                has_assignment: true,
+                has_method_arrow: true,
+            }
+        );
+
+        // Long (>16 byte) identifier falls back cleanly in front_text_ascii
+        let l6 = Lexer::new("very_long_identifier_name = 1\n");
+        let p6 = Parser::new(&l6);
+        let mut buf = [0u8; 16];
+        assert_eq!(p6.front_text_ascii(&mut buf), None);
+        assert!(p6.front_text_eq("very_long_identifier_name"));
     }
 
     // TODO: Slowly but surely, we can work towards this
